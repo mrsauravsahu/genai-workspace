@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "editor": {
+      "type": "stdio",
+      "command": "${GW_HUB:-.}/scripts/editor-mcp",
+      "args": []
+    }
+  }
+}

@@ -6,7 +6,7 @@
     },
     "editor": {
       "type": "stdio",
-      "command": "./scripts/editor-mcp",
+      "command": "${GW_HUB:-.}/scripts/editor-mcp",
       "args": []
     }
   }
