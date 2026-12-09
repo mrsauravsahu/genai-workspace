@@ -16,8 +16,9 @@ conversation.
 
 Which nvim: $NVIM, which nvim sets for everything started from its terminals,
 including the harness split (custom.harness) and the MCP servers the harness
-spawns. Without it (a harness outside nvim), it falls back to a running nvim with
-a UI attached, preferring the one whose cwd contains the file.
+spawns. Without it (a harness outside nvim), it tries the nvim running in the same
+tmux window as the harness first (the one the user is looking at), then falls back
+to a running nvim with a UI attached, preferring the one whose cwd contains the file.
 
 Speaks MCP over stdio (newline-delimited JSON-RPC). Needs only python3 and nvim.
 """
@@ -202,6 +203,27 @@ def remote_expr(server, expr):
     return out.stdout.strip()
 
 
+def window_pids():
+    """PIDs of the shells in every pane of the tmux window this harness runs in."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return set()
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-t", pane, "-F", "#{pane_pid}"],
+                             capture_output=True, text=True, timeout=5)
+    except Exception:
+        return set()
+    return {int(p) for p in out.stdout.split()} if out.returncode == 0 else set()
+
+
+def ancestors(pid, parents):
+    seen = set()
+    while pid and pid not in seen:
+        seen.add(pid)
+        yield pid
+        pid = parents.get(pid)
+
+
 def find_server(path):
     # Started from inside an nvim: that nvim or nothing. Falling back would open
     # the file in some other instance the user isn't looking at.
@@ -209,8 +231,24 @@ def find_server(path):
     if env:
         return env
     pattern = os.path.join(tempfile.gettempdir(), f"nvim.{os.environ.get('USER', '')}", "*", "nvim.*.0")
+    socks = glob.glob(pattern)
+    # With several nvims running, the one the user means is the one in this tmux
+    # window (gw puts editor and harness side by side). The pid is in the socket
+    # name; match it, or an ancestor of it (the TUI parents the server), to a pane.
+    panes = window_pids()
+    if panes:
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+        parents = {int(a): int(b) for a, b in (l.split() for l in ps.splitlines() if l.strip())}
+        for sock in socks:
+            try:
+                pid = int(os.path.basename(sock).split(".")[1])
+                if panes & set(ancestors(pid, parents)):
+                    remote_expr(sock, "1")  # alive?
+                    return sock
+            except Exception:
+                continue
     best, best_len = None, -1
-    for sock in glob.glob(pattern):
+    for sock in socks:
         try:
             uis, cwd = remote_expr(sock, 'len(nvim_list_uis()) . "\n" . getcwd()').split("\n", 1)
         except Exception:
