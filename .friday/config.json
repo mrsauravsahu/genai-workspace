@@ -1,6 +1,6 @@
 {
   "editor": "nvim",
-  "harnessTemplateCommand": "claude agents --add-dir {{hub}}",
+  "harnessTemplateCommand": "claude agents --add-dir {{hub}} --mcp-config {{hub}}/.friday/editor-mcp.json",
   "settings": {
     "openHarnessInEditor": false
   }

@@ -51,6 +51,8 @@ fi
 editor="${GW_EDITOR:-$editor}"
 ai="${2:-$ai}"
 ai="${ai//\{\{hub\}\}/${(q)hub}}"              # template: {{hub}} -> hub root
+# GW_HUB lets the hub's editor MCP (.friday/mcp.json) resolve from any cwd.
+ai="env GW_HUB=${(q)hub} $ai"
 dir="${1:-$PWD}"
 dir="${dir:A}"
 [[ -d "$dir" ]] || { print -u2 "gw: no such dir: $dir"; exit 1 }
