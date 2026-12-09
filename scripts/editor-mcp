@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
-"""editor-mcp — the hub's `editor` MCP server, cut down to one tool: open_file.
+"""editor-mcp — the hub's `editor` MCP server: a few lean tools over the user's nvim.
 
-It runs a native `:edit <file>` in the user's nvim, in an editor window rather
-than whichever window has focus. While you type to the harness that is the
-harness split itself, and a plain `:e` would swap the file in over it. Focus
-stays put, so opening a file never pulls you out of the conversation.
+  open_file         native `:edit <file>` in an editor window (never the harness
+                    split), focus stays put
+  change_directory  `:cd` / `:tcd` / `:lcd`, so nvim follows the repo or worktree
+                    you are working in (gw starts nvim at the hub root)
+  get_context       cwd, the file/cursor the user is looking at, open buffers
+  get_diagnostics   LSP/linter diagnostics for a file or all open buffers
+  reload_buffers    `:checktime`, pick up files you edited on disk
+
+Edits happen in an editor window rather than whichever window has focus. While
+you type to the harness that is the harness split itself, and a plain `:e` would
+swap the file in over it. Focus stays put, so nothing pulls the user out of the
+conversation.
 
 Which nvim: $NVIM, which nvim sets for everything started from its terminals,
 including the harness split (custom.harness) and the MCP servers the harness
-spawns. Without it (a harness outside nvim), it falls back to a running nvim with
-a UI attached, preferring the one whose cwd contains the file.
+spawns. Without it (a harness outside nvim), it tries the nvim running in the same
+tmux window as the harness first (the one the user is looking at), then falls back
+to a running nvim with a UI attached, preferring the one whose cwd contains the file.
 
 Speaks MCP over stdio (newline-delimited JSON-RPC). Needs only python3 and nvim.
 """
@@ -21,14 +30,22 @@ import subprocess
 import sys
 import tempfile
 
-# Runs inside nvim via luaeval, with _A = { path, line }.
-OPEN_LUA = r"""
-(function(path, line)
+# Lua snippets run inside nvim via luaeval, with _A = the tool's argument list.
+# Each is a function expression whose result is a JSON string.
+EDITABLE = r"""
   local function editable(w)
     local b = vim.api.nvim_win_get_buf(w)
     return vim.api.nvim_win_get_config(w).relative == ""
       and vim.bo[b].buftype == "" and vim.bo[b].filetype ~= "NvimTree"
   end
+"""
+
+OPEN_LUA = (
+    r"""
+(function(path, line)
+"""
+    + EDITABLE
+    + r"""
   local cur = vim.api.nvim_get_current_win()
   local target = editable(cur) and cur or nil
   if not target then
@@ -53,23 +70,126 @@ OPEN_LUA = r"""
     end
   end)
   vim.cmd("redraw")
-  return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(target))
+  return vim.json.encode(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(target)))
+end)(_A[1], _A[2])
+"""
+)
+
+CD_LUA = r"""
+(function(path, scope)
+  local cmd = ({ global = "cd", tab = "tcd", window = "lcd" })[scope]
+  if not cmd then error("scope must be global, tab or window") end
+  -- Resolve relative paths against nvim's cwd, not this process's.
+  path = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+  if vim.fn.isdirectory(path) == 0 then error("not a directory: " .. path) end
+  vim.cmd(cmd .. " " .. vim.fn.fnameescape(path))
+  return vim.json.encode(vim.fn.getcwd())
 end)(_A[1], _A[2])
 """
 
-TOOL = {
-    "name": "open_file",
-    "description": "Open a file in the user's nvim (native :edit) so they can see it. "
-    "Opens in the editor window, never the harness split, and leaves focus where it is.",
-    "inputSchema": {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File to open; relative paths resolve against the harness's cwd."},
-            "line": {"type": "integer", "description": "Optional 1-based line to put the cursor on."},
+CONTEXT_LUA = (
+    r"""
+(function()
+"""
+    + EDITABLE
+    + r"""
+  local wins = {}
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if editable(w) then
+      local b = vim.api.nvim_win_get_buf(w)
+      local pos = vim.api.nvim_win_get_cursor(w)
+      wins[#wins + 1] = { path = vim.api.nvim_buf_get_name(b), line = pos[1], col = pos[2] + 1,
+        current = w == vim.api.nvim_get_current_win() }
+    end
+  end
+  local bufs = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[b].buflisted and vim.bo[b].buftype == "" and vim.api.nvim_buf_get_name(b) ~= "" then
+      bufs[#bufs + 1] = { path = vim.api.nvim_buf_get_name(b), modified = vim.bo[b].modified }
+    end
+  end
+  return vim.json.encode({ cwd = vim.fn.getcwd(), visible = wins, buffers = bufs, mode = vim.fn.mode() })
+end)()
+"""
+)
+
+DIAG_LUA = r"""
+(function(path)
+  local bufnr
+  if path ~= "" then
+    bufnr = vim.fn.bufnr(path)
+    if bufnr < 0 then error("not open in nvim: " .. path) end
+  end
+  local sev = { "ERROR", "WARN", "INFO", "HINT" }
+  local out = {}
+  for _, d in ipairs(vim.diagnostic.get(bufnr)) do
+    out[#out + 1] = { path = vim.api.nvim_buf_get_name(d.bufnr), line = d.lnum + 1, col = d.col + 1,
+      severity = sev[d.severity], source = d.source, message = d.message }
+  end
+  return vim.json.encode(out)
+end)(_A[1])
+"""
+
+RELOAD_LUA = r"""
+(function()
+  vim.cmd("silent! checktime")
+  return vim.json.encode("ok")
+end)()
+"""
+
+TOOLS = [
+    {
+        "name": "open_file",
+        "description": "Open a file in the user's nvim (native :edit) so they can see it. "
+        "Opens in the editor window, never the harness split, and leaves focus where it is.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File to open; relative paths resolve against the harness's cwd."},
+                "line": {"type": "integer", "description": "Optional 1-based line to put the cursor on."},
+            },
+            "required": ["path"],
         },
-        "required": ["path"],
     },
-}
+    {
+        "name": "change_directory",
+        "description": "Change nvim's working directory (:cd) so the file tree, pickers and relative "
+        "paths follow the repo or worktree you are working in. gw starts nvim at the hub root, so call "
+        "this when you move into repos/<repo> or a worktree.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Directory; relative paths resolve against the harness's cwd."},
+                "scope": {
+                    "type": "string",
+                    "enum": ["global", "tab", "window"],
+                    "description": "global = :cd (default), tab = :tcd, window = :lcd.",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "get_context",
+        "description": "What the user has in nvim: working directory, visible editor windows "
+        "(file, cursor line/column, which one is current), open buffers with modified flags, and mode.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_diagnostics",
+        "description": "LSP/linter diagnostics from nvim, for one open file or all open buffers.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Optional file; omit for all open buffers."}},
+        },
+    },
+    {
+        "name": "reload_buffers",
+        "description": "Make nvim re-read open files that changed on disk (:checktime). "
+        "Call after editing files so the user sees the new content.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
 
 
 def remote_expr(server, expr):
@@ -83,6 +203,27 @@ def remote_expr(server, expr):
     return out.stdout.strip()
 
 
+def window_pids():
+    """PIDs of the shells in every pane of the tmux window this harness runs in."""
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return set()
+    try:
+        out = subprocess.run(["tmux", "list-panes", "-t", pane, "-F", "#{pane_pid}"],
+                             capture_output=True, text=True, timeout=5)
+    except Exception:
+        return set()
+    return {int(p) for p in out.stdout.split()} if out.returncode == 0 else set()
+
+
+def ancestors(pid, parents):
+    seen = set()
+    while pid and pid not in seen:
+        seen.add(pid)
+        yield pid
+        pid = parents.get(pid)
+
+
 def find_server(path):
     # Started from inside an nvim: that nvim or nothing. Falling back would open
     # the file in some other instance the user isn't looking at.
@@ -90,8 +231,24 @@ def find_server(path):
     if env:
         return env
     pattern = os.path.join(tempfile.gettempdir(), f"nvim.{os.environ.get('USER', '')}", "*", "nvim.*.0")
+    socks = glob.glob(pattern)
+    # With several nvims running, the one the user means is the one in this tmux
+    # window (gw puts editor and harness side by side). The pid is in the socket
+    # name; match it, or an ancestor of it (the TUI parents the server), to a pane.
+    panes = window_pids()
+    if panes:
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+        parents = {int(a): int(b) for a, b in (l.split() for l in ps.splitlines() if l.strip())}
+        for sock in socks:
+            try:
+                pid = int(os.path.basename(sock).split(".")[1])
+                if panes & set(ancestors(pid, parents)):
+                    remote_expr(sock, "1")  # alive?
+                    return sock
+            except Exception:
+                continue
     best, best_len = None, -1
-    for sock in glob.glob(pattern):
+    for sock in socks:
         try:
             uis, cwd = remote_expr(sock, 'len(nvim_list_uis()) . "\n" . getcwd()').split("\n", 1)
         except Exception:
@@ -106,13 +263,43 @@ def find_server(path):
     return best
 
 
+def call_lua(server, lua, args):
+    # JSON strings are valid Vim double-quoted strings.
+    return json.loads(remote_expr(server, f"luaeval({json.dumps(lua)}, {json.dumps(args)})"))
+
+
 def open_file(args):
     path = os.path.abspath(os.path.expanduser(args["path"]))
     line = int(args.get("line") or 0)
-    server = find_server(path)
-    # JSON strings are valid Vim double-quoted strings.
-    opened = remote_expr(server, f"luaeval({json.dumps(OPEN_LUA)}, [{json.dumps(path)}, {line}])")
+    opened = call_lua(find_server(path), OPEN_LUA, [path, line])
     return f"opened {opened}" + (f":{line}" if line else "")
+
+
+def change_directory(args):
+    # Resolve against the harness's cwd here, so a relative path means what the
+    # caller sees; nvim's own cwd may be elsewhere (that is why we are called).
+    path = os.path.abspath(os.path.expanduser(args["path"]))
+    cwd = call_lua(find_server(path), CD_LUA, [path, args.get("scope") or "global"])
+    return f"nvim cwd is now {cwd}"
+
+
+def get_context(args):
+    return json.dumps(call_lua(find_server(os.getcwd()), CONTEXT_LUA, []), indent=2)
+
+
+def get_diagnostics(args):
+    path = args.get("path")
+    path = os.path.abspath(os.path.expanduser(path)) if path else ""
+    found = call_lua(find_server(path or os.getcwd()), DIAG_LUA, [path])
+    return json.dumps(found, indent=2) if found else "no diagnostics"
+
+
+def reload_buffers(args):
+    call_lua(find_server(os.getcwd()), RELOAD_LUA, [])
+    return "buffers reloaded"
+
+
+HANDLERS = {f.__name__: f for f in (open_file, change_directory, get_context, get_diagnostics, reload_buffers)}
 
 
 def handle(msg):
@@ -121,20 +308,21 @@ def handle(msg):
         return {
             "protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "editor-mcp", "version": "1.0.0"},
+            "serverInfo": {"name": "editor-mcp", "version": "1.1.0"},
         }
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": [TOOL]}
+        return {"tools": TOOLS}
     if method == "tools/call":
         params = msg.get("params", {})
-        if params.get("name") != "open_file":
-            raise KeyError(f"unknown tool {params.get('name')}")
+        name = params.get("name")
+        if name not in HANDLERS:
+            raise KeyError(f"unknown tool {name}")
         try:
-            text, err = open_file(params.get("arguments", {})), False
+            text, err = HANDLERS[name](params.get("arguments") or {}), False
         except Exception as e:  # report to the model, not as a protocol error
-            text, err = f"open_file failed: {e}", True
+            text, err = f"{name} failed: {e}", True
         return {"content": [{"type": "text", "text": text}], "isError": err}
     raise KeyError(f"method not found: {method}")
 
